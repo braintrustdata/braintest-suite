@@ -190,6 +190,77 @@ class FunctionalEndpointCoverageTest(unittest.TestCase):
         self.assertEqual(request_mock.call_args.kwargs["data"], b"otlp-protobuf")
         self.assertNotIn("json", request_mock.call_args.kwargs)
 
+    @patch("braintest_suite.functional_test.run.http_client")
+    def test_batch_update_adds_then_removes_project_acl(self, http_client_mock):
+        self.runner._resource_ids.update({"project_id": "project-id", "group_id": "group-id"})
+        http_client_mock.side_effect = [
+            FakeResponse({"added_acls": [{"id": "acl-id"}], "removed_acls": []}),
+            FakeResponse({"added_acls": [], "removed_acls": [{"id": "acl-id"}]}),
+        ]
+
+        self.runner._batch_update_acl()
+
+        acl = {
+            "object_type": "project",
+            "object_id": "project-id",
+            "group_id": "group-id",
+            "permission": "update",
+        }
+        self.assertEqual(
+            [call.kwargs["payload"] for call in http_client_mock.call_args_list],
+            [{"add_acls": [acl]}, {"remove_acls": [acl]}],
+        )
+        self.assertTrue(
+            all(call.kwargs["url"].endswith("/v1/acl/batch_update") for call in http_client_mock.call_args_list)
+        )
+        self.assertTrue(all(record.status == "PASS" for record in self.runner._records))
+
+    @patch("braintest_suite.functional_test.run.http_client")
+    def test_patch_members_creates_and_removes_service_account(self, http_client_mock):
+        self.runner._resource_ids["org_id"] = "org-id"
+        http_client_mock.side_effect = [
+            FakeResponse({"status": "success", "org_id": "org-id", "added_users": [{"id": "service-account-id"}]}),
+            FakeResponse({"status": "success", "org_id": "org-id"}),
+        ]
+
+        self.runner._patch_organization_members()
+
+        create_payload = http_client_mock.call_args_list[0].kwargs["payload"]
+        self.assertEqual(create_payload["org_id"], "org-id")
+        self.assertEqual(len(create_payload["invite_users"]["service_accounts"]), 1)
+        self.assertNotIn("token_name", create_payload["invite_users"]["service_accounts"][0])
+        self.assertEqual(
+            http_client_mock.call_args_list[1].kwargs["payload"],
+            {"org_id": "org-id", "remove_users": {"ids": ["service-account-id"]}},
+        )
+        self.assertTrue(
+            all(
+                call.kwargs["method"] == "PATCH" and call.kwargs["url"].endswith("/v1/organization/members")
+                for call in http_client_mock.call_args_list
+            )
+        )
+        self.assertTrue(all(record.status == "PASS" for record in self.runner._records))
+
+    @patch("braintest_suite.functional_test.run.http_client")
+    def test_ingest_key_inserts_logs3_with_key_bearer(self, http_client_mock):
+        self.runner._resource_ids["project_id"] = "project-id"
+        http_client_mock.side_effect = lambda **kwargs: (
+            FakeResponse({"id": "ingest-key-id", "url": "https://bt-ik-secret@api.example.test/logs3"})
+            if kwargs["url"].endswith("/v1/ingest_key")
+            else FakeResponse({"ids": [kwargs["payload"]["rows"][0]["id"]]})
+        )
+
+        self.runner._insert_logs3_with_ingest_key()
+
+        create_call, insert_call = http_client_mock.call_args_list
+        self.assertEqual(create_call.kwargs["payload"]["project_id"], "project-id")
+        self.assertEqual(insert_call.kwargs["method"], "POST")
+        self.assertEqual(insert_call.kwargs["url"], "https://api.example.test/logs3")
+        self.assertEqual(insert_call.kwargs["headers"]["Authorization"], "Bearer bt-ik-secret")
+        self.assertNotIn("project_id", insert_call.kwargs["payload"]["rows"][0])
+        self.assertEqual(self.runner._resource_ids["ingest_key_id"], "ingest-key-id")
+        self.assertTrue(all(record.status == "PASS" for record in self.runner._records))
+
 
 if __name__ == "__main__":
     unittest.main()

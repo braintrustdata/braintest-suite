@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -198,6 +198,7 @@ class FunctionalTestRunner:
             self._upload_and_read_attachment,
             self._insert_and_fetch_project_logs,
             self._insert_and_fetch_logs3,
+            self._insert_logs3_with_ingest_key,
             self._insert_and_fetch_logs3_overflow,
             self._ingest_otel_trace,
             self._create_and_read_role,
@@ -206,6 +207,7 @@ class FunctionalTestRunner:
             self._create_and_read_experiment,
             self._create_and_read_prompt,
             self._create_and_read_acl,
+            self._batch_update_acl,
             self._create_and_read_project_automation,
             self._create_and_read_project_score,
             self._create_and_read_project_tag,
@@ -214,6 +216,7 @@ class FunctionalTestRunner:
             self._create_and_read_api_key,
             self._create_and_read_env_var,
             self._create_and_read_environment,
+            self._patch_organization_members,
         ]
 
     def run_core_sequence(self) -> None:
@@ -612,6 +615,82 @@ class FunctionalTestRunner:
             endpoint=f"/v1/acl/{acl_id}",
         )
 
+    def _batch_update_acl(self) -> None:
+        project_id = self._resource_ids.get("project_id")
+        group_id = self._resource_ids.get("group_id")
+        if not project_id or not group_id:
+            reason = "Missing project_id or group_id"
+            self._skip("Batch add ACL", "POST", "/v1/acl/batch_update", reason)
+            self._skip("Batch remove ACL", "POST", "/v1/acl/batch_update", reason)
+            return
+
+        acl = {
+            "object_type": "project",
+            "object_id": project_id,
+            "group_id": group_id,
+            "permission": "update",
+        }
+        ok, _ = self._call_api(
+            call="Batch add ACL",
+            method="POST",
+            endpoint="/v1/acl/batch_update",
+            payload={"add_acls": [acl]},
+            validate=lambda body, _response: self._require_objects(body, "added_acls", "Batch add ACL"),
+        )
+        if not ok:
+            self._skip("Batch remove ACL", "POST", "/v1/acl/batch_update", "Batch add ACL failed")
+            return
+
+        self._call_api(
+            call="Batch remove ACL",
+            method="POST",
+            endpoint="/v1/acl/batch_update",
+            payload={"remove_acls": [acl]},
+            validate=lambda body, _response: self._require_objects(body, "removed_acls", "Batch remove ACL"),
+        )
+
+    def _patch_organization_members(self) -> None:
+        payload: dict[str, Any] = {
+            "invite_users": {
+                "service_accounts": [{"name": self._unique_name(f"{self._name_prefix}-service-account")}],
+            },
+        }
+        org_id = self._resource_ids.get("org_id")
+        if org_id:
+            payload["org_id"] = org_id
+
+        ok, body = self._call_api(
+            call="Create service account",
+            method="PATCH",
+            endpoint="/v1/organization/members",
+            payload=payload,
+            validate=self._validate_added_service_account,
+        )
+        added_users = body.get("added_users") if isinstance(body, dict) else None
+        service_account = added_users[0] if isinstance(added_users, list) and added_users else None
+        service_account_id = service_account.get("id") if isinstance(service_account, dict) else None
+        if not ok or not service_account_id:
+            self._skip(
+                "Remove service account",
+                "PATCH",
+                "/v1/organization/members",
+                "Service account was not created",
+            )
+            return
+
+        remove_payload: dict[str, Any] = {"remove_users": {"ids": [service_account_id]}}
+        if org_id:
+            remove_payload["org_id"] = org_id
+        self._call_api(
+            call="Remove service account",
+            method="PATCH",
+            endpoint="/v1/organization/members",
+            payload=remove_payload,
+            validate=lambda response_body, _response: (
+                None if response_body.get("status") == "success" else "Organization members response was not successful"
+            ),
+        )
+
     def _insert_and_fetch_project_logs(self) -> None:
         project_id = self._resource_ids.get("project_id")
         if not project_id:
@@ -694,6 +773,68 @@ class FunctionalTestRunner:
             )
             return
         self._wait_for_project_log(marker, "Verify Logs3 event")
+
+    def _insert_logs3_with_ingest_key(self) -> None:
+        project_id = self._resource_ids.get("project_id")
+        if not project_id:
+            self._skip("Create ingest key", "POST", "/v1/ingest_key", "Missing project_id")
+            self._skip("Insert Logs3 event with ingest key", "POST", "/logs3", "Ingest key was not created")
+            return
+
+        ok, body = self._call_api(
+            call="Create ingest key",
+            method="POST",
+            endpoint="/v1/ingest_key",
+            payload={
+                "project_id": project_id,
+                "name": self._unique_name(f"{self._name_prefix}-ingest-key"),
+            },
+        )
+        if not ok:
+            self._skip("Insert Logs3 event with ingest key", "POST", "/logs3", "Ingest key was not created")
+            return
+
+        ingest_key_id = self._extract_id("ingest key", body)
+        if not ingest_key_id:
+            self._skip("Insert Logs3 event with ingest key", "POST", "/logs3", "Ingest key was not created")
+            return
+        self._resource_ids["ingest_key_id"] = ingest_key_id
+
+        key_url = body.get("url")
+        username = urlparse(key_url).username if isinstance(key_url, str) else None
+        if not username:
+            self._record(
+                call="Capture ingest key",
+                method="N/A",
+                endpoint="/v1/ingest_key",
+                status="FAIL",
+                status_code=None,
+                details="Create ingest key response did not include a key URL",
+            )
+            self._skip("Insert Logs3 event with ingest key", "POST", "/logs3", "Ingest key URL was missing")
+            return
+
+        row_id = str(uuid.uuid4())
+        marker = self._unique_name("functional-ingest-key")
+        self._call_api(
+            call="Insert Logs3 event with ingest key",
+            method="POST",
+            endpoint="/logs3",
+            payload={
+                "rows": [
+                    {
+                        "id": row_id,
+                        "input": {"message": marker},
+                        "output": {"message": marker},
+                    }
+                ],
+                "api_version": 2,
+            },
+            headers={"Authorization": f"Bearer {username}"},
+            validate=lambda response_body, _response: (
+                None if response_body.get("ids") == [row_id] else "Logs3 response did not echo the inserted row id"
+            ),
+        )
 
     def _insert_and_fetch_logs3_overflow(self) -> None:
         project_id = self._resource_ids.get("project_id")
@@ -1247,6 +1388,7 @@ class FunctionalTestRunner:
             ("dataset_id", "Delete dataset", "/v1/dataset/{id}"),
             ("group_id", "Delete group", "/v1/group/{id}"),
             ("role_id", "Delete role", "/v1/role/{id}"),
+            ("ingest_key_id", "Delete ingest key", "/v1/ingest_key/{id}"),
             ("project_id", "Delete project", "/v1/project/{id}"),
         ]
 
@@ -1387,6 +1529,23 @@ class FunctionalTestRunner:
                 details=str(exc),
             )
             return False
+
+    @staticmethod
+    def _require_objects(body: dict[str, Any], field: str, call: str) -> str | None:
+        items = body.get(field)
+        if isinstance(items, list) and items:
+            return None
+        return f"{call} response did not include {field}"
+
+    @staticmethod
+    def _validate_added_service_account(body: dict[str, Any], _response: requests.Response) -> str | None:
+        if body.get("status") != "success":
+            return "Organization members response was not successful"
+        added_users = body.get("added_users")
+        added_user = added_users[0] if isinstance(added_users, list) and added_users else None
+        if not isinstance(added_user, dict) or not added_user.get("id"):
+            return "Organization members response did not include the new service account"
+        return None
 
     def _extract_id(self, resource_name: str, body: dict[str, Any]) -> str | None:
         resource_id = body.get("id") if isinstance(body, dict) else None

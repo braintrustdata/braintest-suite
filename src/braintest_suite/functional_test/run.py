@@ -659,7 +659,7 @@ class FunctionalTestRunner:
         if org_id:
             payload["org_id"] = org_id
 
-        ok, body = self._call_api(
+        _, body = self._call_api(
             call="Create service account",
             method="PATCH",
             endpoint="/v1/organization/members",
@@ -669,7 +669,7 @@ class FunctionalTestRunner:
         added_users = body.get("added_users") if isinstance(body, dict) else None
         service_account = added_users[0] if isinstance(added_users, list) and added_users else None
         service_account_id = service_account.get("id") if isinstance(service_account, dict) else None
-        if not ok or not service_account_id:
+        if not service_account_id:
             self._skip(
                 "Remove service account",
                 "PATCH",
@@ -678,18 +678,9 @@ class FunctionalTestRunner:
             )
             return
 
-        remove_payload: dict[str, Any] = {"remove_users": {"ids": [service_account_id]}}
-        if org_id:
-            remove_payload["org_id"] = org_id
-        self._call_api(
-            call="Remove service account",
-            method="PATCH",
-            endpoint="/v1/organization/members",
-            payload=remove_payload,
-            validate=lambda response_body, _response: (
-                None if response_body.get("status") == "success" else "Organization members response was not successful"
-            ),
-        )
+        # Keep the id until removal succeeds so final cleanup can retry a failed PATCH.
+        self._resource_ids["service_account_id"] = str(service_account_id)
+        self._remove_service_account(str(service_account_id))
 
     def _insert_and_fetch_project_logs(self) -> None:
         project_id = self._resource_ids.get("project_id")
@@ -1369,6 +1360,10 @@ class FunctionalTestRunner:
 
         print("Cleaning up created resources...")
 
+        service_account_id = self._resource_ids.get("service_account_id")
+        if service_account_id:
+            self._remove_service_account(service_account_id)
+
         cleanup_steps = [
             ("env_var_id", "Delete env var", "/v1/env_var/{id}"),
             ("environment_id", "Delete environment", "/environment/{id}"),
@@ -1423,6 +1418,23 @@ class FunctionalTestRunner:
                 endpoint=endpoint,
                 payload=payload,
             )
+
+    def _remove_service_account(self, service_account_id: str) -> None:
+        payload: dict[str, Any] = {"remove_users": {"ids": [service_account_id]}}
+        org_id = self._resource_ids.get("org_id")
+        if org_id:
+            payload["org_id"] = org_id
+        removed, _ = self._call_api(
+            call="Remove service account",
+            method="PATCH",
+            endpoint="/v1/organization/members",
+            payload=payload,
+            validate=lambda response_body, _response: (
+                None if response_body.get("status") == "success" else "Organization members response was not successful"
+            ),
+        )
+        if removed:
+            self._resource_ids.pop("service_account_id", None)
 
     def _call_api(
         self,

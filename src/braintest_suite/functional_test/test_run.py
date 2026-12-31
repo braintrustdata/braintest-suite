@@ -240,6 +240,33 @@ class FunctionalEndpointCoverageTest(unittest.TestCase):
             )
         )
         self.assertTrue(all(record.status == "PASS" for record in self.runner._records))
+        self.assertNotIn("service_account_id", self.runner._resource_ids)
+
+    @patch("braintest_suite.functional_test.run.http_client")
+    def test_failed_service_account_removal_is_retried_during_cleanup(self, http_client_mock):
+        self.runner._resource_ids["org_id"] = "org-id"
+        http_client_mock.side_effect = [
+            FakeResponse({"status": "success", "org_id": "org-id", "added_users": [{"id": "service-account-id"}]}),
+            requests.exceptions.HTTPError("temporary server error"),
+            FakeResponse({"status": "success", "org_id": "org-id"}),
+        ]
+
+        self.runner._patch_organization_members()
+
+        self.assertEqual(self.runner._resource_ids.get("service_account_id"), "service-account-id")
+        remove_record = self.runner._records[-1]
+        self.assertEqual(remove_record.call, "Remove service account")
+        self.assertEqual(remove_record.status, "FAIL")
+
+        self.runner._cleanup_resources()
+
+        retry = http_client_mock.call_args_list[2]
+        self.assertEqual(retry.kwargs["method"], "PATCH")
+        self.assertEqual(
+            retry.kwargs["payload"],
+            {"org_id": "org-id", "remove_users": {"ids": ["service-account-id"]}},
+        )
+        self.assertNotIn("service_account_id", self.runner._resource_ids)
 
     @patch("braintest_suite.functional_test.run.http_client")
     def test_ingest_key_inserts_logs3_with_key_bearer(self, http_client_mock):
